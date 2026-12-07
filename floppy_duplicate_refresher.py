@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Floppy duplicate scanner.
+Floppy Duplicate Refresher.
 
 Artist mode:
   - Finds duplicate artist names (case-insensitive; whitespace-normalized).
@@ -43,6 +43,16 @@ SYNC_METHOD = os.getenv("SYNC_METHOD", "POST").strip().upper()
 DRY_RUN_DEFAULT = os.getenv("DRY_RUN_DEFAULT", "true").strip().lower() in {
     "1", "true", "yes", "on"
 }
+# Comma-separated metadata groups to check in artist detail responses.
+# Each group supports aliases so Floppy/API version differences are tolerated.
+ARTIST_REQUIRED_METADATA = [
+    value.strip().lower()
+    for value in os.getenv(
+        "ARTIST_REQUIRED_METADATA",
+        "musicbrainz_id,biography,image,genres,country"
+    ).split(",")
+    if value.strip()
+]
 
 API_ROOT = f"{FLOPPY_URL}/api/v1" if FLOPPY_URL else ""
 
@@ -165,6 +175,20 @@ class FloppyClient:
     def albums(self) -> list[dict]:
         return self.get_all("albums")
 
+    def artist_detail(self, ident: Any) -> dict:
+        response = self.request("GET", f"music/artists/{ident}/")
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise FloppyAPIError(
+                f"Unexpected artist detail response for ID {ident}"
+            )
+        # Support common API wrappers.
+        for key in ("artist", "data", "result"):
+            nested = payload.get(key)
+            if isinstance(nested, dict):
+                return nested
+        return payload
+
     def sync_artist_discography(self, artist_id: Any) -> None:
         path = f"music/artists/{artist_id}/sync-discography/"
         self.request(SYNC_METHOD, path)
@@ -241,6 +265,142 @@ def find_album_duplicates(albums: list[dict]) -> list[list[dict]]:
             groups[key].append(item)
 
     return [group for group in groups.values() if len(group) > 1]
+
+
+
+
+# Artist metadata fields can have different names across Floppy/API versions.
+ARTIST_FIELD_ALIASES = {
+    "musicbrainz_id": (
+        "musicbrainz_id", "musicbrainzid", "mbid", "musicbrainz",
+    ),
+    "biography": (
+        "biography", "bio", "description", "artist_bio",
+    ),
+    "image": (
+        "image", "image_url", "imageurl", "picture", "picture_url",
+        "thumbnail", "thumbnail_url", "artist_image", "cover",
+    ),
+    "genres": ("genres", "genre", "tags"),
+    "country": ("country", "country_name", "area"),
+    "type": ("type", "artist_type", "artisttype"),
+    "begin_date": (
+        "begin_date", "begindate", "formed", "formed_year", "birth_date",
+    ),
+}
+
+
+def value_is_missing(value: Any) -> bool:
+    """Return True when a metadata value is empty or absent."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple, set, dict)):
+        return len(value) == 0
+    return False
+
+
+def get_field_value(data: dict, aliases: tuple[str, ...]) -> Any:
+    """Look up a metadata field case-insensitively, including lifespan dates."""
+    normalized = {str(key).lower(): value for key, value in data.items()}
+
+    for alias in aliases:
+        if alias in normalized:
+            return normalized[alias]
+
+    if "begin_date" in aliases:
+        lifespan = normalized.get("life_span") or normalized.get("lifespan")
+        if isinstance(lifespan, dict):
+            for key in ("begin", "begin_date", "start"):
+                if key in lifespan:
+                    return lifespan[key]
+
+    return None
+
+
+def find_incomplete_artists(
+    client: FloppyClient,
+    artists: list[dict],
+) -> list[tuple[dict, list[str]]]:
+    """Fetch artist detail records and return artists missing configured fields."""
+    incomplete: list[tuple[dict, list[str]]] = []
+
+    for index, artist in enumerate(artists, start=1):
+        ident = artist_id(artist)
+        name = artist_name(artist) or f"(unnamed artist ID {ident})"
+
+        if ident is None:
+            log.warning("Skipping artist without an ID: %s", name)
+            continue
+
+        try:
+            detail = client.artist_detail(ident)
+        except FloppyAPIError as exc:
+            log.error(
+                "Could not inspect artist %s (ID %s): %s",
+                name, ident, exc
+            )
+            continue
+
+        missing: list[str] = []
+        for field in ARTIST_REQUIRED_METADATA:
+            aliases = ARTIST_FIELD_ALIASES.get(field, (field,))
+            value = get_field_value(detail, aliases)
+            if value_is_missing(value):
+                missing.append(field)
+
+        if missing:
+            combined = dict(artist)
+            combined.update(detail)
+            incomplete.append((combined, missing))
+
+        if index % 100 == 0:
+            log.info(
+                "Checked metadata for %d/%d artists", index, len(artists)
+            )
+
+    return incomplete
+
+
+def print_incomplete_artists(
+    items: list[tuple[dict, list[str]]],
+) -> None:
+    print(f"\nFound {len(items)} artist(s) with incomplete metadata.\n")
+    for artist, missing in items:
+        print(
+            f"ARTIST: {artist_name(artist) or '(unnamed)'} "
+            f"| ID: {artist_id(artist)}"
+        )
+        print(f"  Missing: {', '.join(missing)}")
+    print()
+
+
+def refresh_incomplete_artists(
+    client: FloppyClient,
+    items: list[tuple[dict, list[str]]],
+) -> None:
+    """Refresh each incomplete artist once, respecting the configured delay."""
+    queue = [artist for artist, _missing in items]
+    if not queue:
+        log.info("No incomplete artists to refresh.")
+        return
+
+    log.info("Auto-refreshing %d incomplete artist(s).", len(queue))
+    for index, artist in enumerate(queue, start=1):
+        ident = artist_id(artist)
+        name = artist_name(artist) or "(unnamed)"
+        try:
+            log.info(
+                "[%d/%d] Syncing discography for incomplete artist %s (ID %s)",
+                index, len(queue), name, ident
+            )
+            client.sync_artist_discography(ident)
+            log.info("Success: %s (ID %s)", name, ident)
+        except FloppyAPIError as exc:
+            log.error("Failed: %s (ID %s): %s", name, ident, exc)
+
+        wait_between_requests(index, len(queue))
 
 
 def print_artist_groups(groups: list[list[dict]]) -> None:
@@ -347,19 +507,20 @@ def main() -> None:
         sys.exit(1)
 
     print("\n====================================")
-    print("       FLOPPY LIBRARY SCANNER")
+    print("       FLOPPY DUPLICATE REFRESHER")
     print("====================================")
     print("1. Find duplicate artists")
     print("2. Find duplicate albums (title + artist)")
     print("3. Refresh ALL artists")
     print("4. Refresh ALL albums (via parent artists)")
-    print("5. Exit")
+    print("5. Find incomplete artists and auto-refresh")
+    print("6. Exit")
 
-    choice = input("\nChoose an option [1-5]: ").strip()
-    if choice == "5":
+    choice = input("\nChoose an option [1-6]: ").strip()
+    if choice == "6":
         print("Goodbye.")
         return
-    if choice not in {"1", "2", "3", "4"}:
+    if choice not in {"1", "2", "3", "4", "5"}:
         print("Invalid choice.")
         return
 
@@ -399,7 +560,7 @@ def main() -> None:
             if not artists:
                 return
             if confirm_execution():
-                refresh_artists(client, [ [item] for item in artists ])
+                refresh_artists(client, [[item] for item in artists])
             else:
                 log.info("Dry-run complete. No refresh requests sent.")
 
@@ -412,20 +573,41 @@ def main() -> None:
                 "album refresh endpoint. This option refreshes each unique "
                 "parent artist's discography once."
             )
-
-            # Build a unique parent-artist queue from all albums. Reuse the
-            # album refresh routine by making one-item groups; that routine
-            # de-duplicates artist IDs before sending refresh requests.
             if not albums:
                 return
-
             if confirm_execution():
                 refresh_album_parent_artists(
-                    client,
-                    [[album] for album in albums]
+                    client, [[album] for album in albums]
                 )
             else:
                 log.info("Dry-run complete. No refresh requests sent.")
+
+        elif choice == "5":
+            log.info("Loading artists for metadata check...")
+            artists = client.artists()
+            print(f"\nChecking metadata for {len(artists)} artist(s)...")
+            print(
+                "Fields checked: " + ", ".join(ARTIST_REQUIRED_METADATA)
+            )
+            incomplete = find_incomplete_artists(client, artists)
+            print_incomplete_artists(incomplete)
+
+            if not incomplete:
+                return
+
+            if DRY_RUN_DEFAULT:
+                log.info(
+                    "DRY RUN: %d incomplete artist(s) found; no refreshes sent. "
+                    "Set DRY_RUN_DEFAULT=false in .env to enable automatic refresh.",
+                    len(incomplete),
+                )
+            else:
+                # By request, no extra confirmation in live mode.
+                print(
+                    f"\nLive mode: automatically refreshing {len(incomplete)} "
+                    "incomplete artist(s)."
+                )
+                refresh_incomplete_artists(client, incomplete)
 
     except FloppyAPIError as exc:
         log.error("%s", exc)
