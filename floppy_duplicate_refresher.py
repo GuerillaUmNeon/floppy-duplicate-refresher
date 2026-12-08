@@ -43,17 +43,6 @@ SYNC_METHOD = os.getenv("SYNC_METHOD", "POST").strip().upper()
 DRY_RUN_DEFAULT = os.getenv("DRY_RUN_DEFAULT", "true").strip().lower() in {
     "1", "true", "yes", "on"
 }
-# Comma-separated metadata groups to check in artist detail responses.
-# Each group supports aliases so Floppy/API version differences are tolerated.
-ARTIST_REQUIRED_METADATA = [
-    value.strip().lower()
-    for value in os.getenv(
-        "ARTIST_REQUIRED_METADATA",
-        "musicbrainz_id,biography,image,genres,country"
-    ).split(",")
-    if value.strip()
-]
-
 API_ROOT = f"{FLOPPY_URL}/api/v1" if FLOPPY_URL else ""
 
 logging.basicConfig(
@@ -269,138 +258,93 @@ def find_album_duplicates(albums: list[dict]) -> list[list[dict]]:
 
 
 
-# Artist metadata fields can have different names across Floppy/API versions.
-ARTIST_FIELD_ALIASES = {
-    "musicbrainz_id": (
-        "musicbrainz_id", "musicbrainzid", "mbid", "musicbrainz",
-    ),
-    "biography": (
-        "biography", "bio", "description", "artist_bio",
-    ),
-    "image": (
-        "image", "image_url", "imageurl", "picture", "picture_url",
-        "thumbnail", "thumbnail_url", "artist_image", "cover",
-    ),
-    "genres": ("genres", "genre", "tags"),
-    "country": ("country", "country_name", "area"),
-    "type": ("type", "artist_type", "artisttype"),
-    "begin_date": (
-        "begin_date", "begindate", "formed", "formed_year", "birth_date",
-    ),
-}
+# Release type aliases used to identify Albums and EPs. Missing/Unknown types
+# are deliberately not treated as Albums or EPs.
+RELEASE_TYPE_KEYS = (
+    "type", "album_type", "release_type", "primary_type", "format",
+)
 
 
-def value_is_missing(value: Any) -> bool:
-    """Return True when a metadata value is empty or absent."""
-    if value is None:
-        return True
-    if isinstance(value, str):
-        return not value.strip()
-    if isinstance(value, (list, tuple, set, dict)):
-        return len(value) == 0
-    return False
+def release_type(album: dict) -> str:
+    value = first_value(album, *RELEASE_TYPE_KEYS)
+    if isinstance(value, dict):
+        value = first_value(value, "name", "title", "type")
+    return normalize(value)
 
 
-def get_field_value(data: dict, aliases: tuple[str, ...]) -> Any:
-    """Look up a metadata field case-insensitively, including lifespan dates."""
-    normalized = {str(key).lower(): value for key, value in data.items()}
-
-    for alias in aliases:
-        if alias in normalized:
-            return normalized[alias]
-
-    if "begin_date" in aliases:
-        lifespan = normalized.get("life_span") or normalized.get("lifespan")
-        if isinstance(lifespan, dict):
-            for key in ("begin", "begin_date", "start"):
-                if key in lifespan:
-                    return lifespan[key]
-
-    return None
-
-
-def find_incomplete_artists(
-    client: FloppyClient,
+def find_artists_without_albums_or_eps(
     artists: list[dict],
-) -> list[tuple[dict, list[str]]]:
-    """Fetch artist detail records and return artists missing configured fields."""
-    incomplete: list[tuple[dict, list[str]]] = []
+    albums: list[dict],
+) -> list[dict]:
+    """Return artists without any associated release explicitly typed Album or EP.
 
-    for index, artist in enumerate(artists, start=1):
+    Album-to-artist IDs are preferred. Normalized artist names are used only
+    when an album record has no artist ID. Releases with missing or Unknown
+    types do not qualify as Albums or EPs.
+    """
+    artists_with_album_or_ep_ids: set[str] = set()
+    artists_with_album_or_ep_names: set[str] = set()
+
+    for album in albums:
+        kind = release_type(album)
+        if kind not in {"album", "ep"}:
+            continue
+
+        name, ident = album_artist_details(album)
+        if ident is not None:
+            artists_with_album_or_ep_ids.add(str(ident))
+        elif normalize(name):
+            artists_with_album_or_ep_names.add(normalize(name))
+
+    candidates: list[dict] = []
+    for artist in artists:
         ident = artist_id(artist)
-        name = artist_name(artist) or f"(unnamed artist ID {ident})"
-
-        if ident is None:
-            log.warning("Skipping artist without an ID: %s", name)
-            continue
-
-        try:
-            detail = client.artist_detail(ident)
-        except FloppyAPIError as exc:
-            log.error(
-                "Could not inspect artist %s (ID %s): %s",
-                name, ident, exc
-            )
-            continue
-
-        missing: list[str] = []
-        for field in ARTIST_REQUIRED_METADATA:
-            aliases = ARTIST_FIELD_ALIASES.get(field, (field,))
-            value = get_field_value(detail, aliases)
-            if value_is_missing(value):
-                missing.append(field)
-
-        if missing:
-            combined = dict(artist)
-            combined.update(detail)
-            incomplete.append((combined, missing))
-
-        if index % 100 == 0:
-            log.info(
-                "Checked metadata for %d/%d artists", index, len(artists)
-            )
-
-    return incomplete
-
-
-def print_incomplete_artists(
-    items: list[tuple[dict, list[str]]],
-) -> None:
-    print(f"\nFound {len(items)} artist(s) with incomplete metadata.\n")
-    for artist, missing in items:
-        print(
-            f"ARTIST: {artist_name(artist) or '(unnamed)'} "
-            f"| ID: {artist_id(artist)}"
+        name_key = normalize(artist_name(artist))
+        has_album_or_ep = (
+            (ident is not None and str(ident) in artists_with_album_or_ep_ids)
+            or (name_key and name_key in artists_with_album_or_ep_names)
         )
-        print(f"  Missing: {', '.join(missing)}")
+        if not has_album_or_ep:
+            candidates.append(artist)
+
+    return candidates
+
+
+def print_artists_without_albums_or_eps(artists: list[dict]) -> None:
+    print(f"\nFound {len(artists)} artist(s) with no Albums or EPs.\n")
+    for artist in artists:
+        name = artist_name(artist) or "(unnamed artist)"
+        print(f"ARTIST: {name} | ID: {artist_id(artist)}")
     print()
 
 
-def refresh_incomplete_artists(
+def refresh_artists_without_albums_or_eps(
     client: FloppyClient,
-    items: list[tuple[dict, list[str]]],
+    artists: list[dict],
 ) -> None:
-    """Refresh each incomplete artist once, respecting the configured delay."""
-    queue = [artist for artist, _missing in items]
-    if not queue:
-        log.info("No incomplete artists to refresh.")
+    """Refresh each artist with no Album/EP releases, respecting the delay."""
+    if not artists:
+        log.info("No artists without Albums or EPs to refresh.")
         return
 
-    log.info("Auto-refreshing %d incomplete artist(s).", len(queue))
-    for index, artist in enumerate(queue, start=1):
+    log.info("Auto-refreshing %d artist(s) with no Albums or EPs.", len(artists))
+    for index, artist in enumerate(artists, start=1):
         ident = artist_id(artist)
-        name = artist_name(artist) or "(unnamed)"
+        name = artist_name(artist) or "(unnamed artist)"
+        if ident is None:
+            log.warning("Skipping artist without an ID: %s", name)
+            continue
         try:
             log.info(
-                "[%d/%d] Syncing discography for incomplete artist %s (ID %s)",
-                index, len(queue), name, ident
+                "[%d/%d] Syncing discography for artist with no Albums or EPs: %s (ID %s)",
+                index, len(artists), name, ident
             )
             client.sync_artist_discography(ident)
             log.info("Success: %s (ID %s)", name, ident)
         except FloppyAPIError as exc:
             log.error("Failed: %s (ID %s): %s", name, ident, exc)
 
-        wait_between_requests(index, len(queue))
+        wait_between_requests(index, len(artists))
 
 
 def print_artist_groups(groups: list[list[dict]]) -> None:
@@ -423,10 +367,17 @@ def print_album_groups(groups: list[list[dict]]) -> None:
         print()
 
 
-def wait_between_requests(completed: int, total: int) -> None:
-    if completed < total and REFRESH_DELAY > 0:
-        log.info("Waiting %s seconds before the next refresh...", REFRESH_DELAY)
-        time.sleep(REFRESH_DELAY)
+def wait_between_requests(
+    completed: int,
+    total: int,
+    delay_seconds: int | None = None,
+) -> None:
+    # Use the configured delay by default; callers can override it for a
+    # specific refresh mode.
+    delay = REFRESH_DELAY if delay_seconds is None else delay_seconds
+    if completed < total and delay > 0:
+        log.info("Waiting %s second(s) before the next refresh...", delay)
+        time.sleep(delay)
 
 
 def refresh_artists(client: FloppyClient, groups: list[list[dict]]) -> None:
@@ -479,12 +430,13 @@ def refresh_album_parent_artists(client: FloppyClient,
     for index, (ident, name) in enumerate(queue, start=1):
         try:
             log.info("[%d/%d] Syncing discography for %s (ID %s)",
-                     index, len(queue), name or "unknown artist", ident)
+                     index, len(queue), name or "(unnamed artist)", ident)
             client.sync_artist_discography(ident)
             log.info("Success: parent artist %s (ID %s)", name, ident)
         except FloppyAPIError as exc:
             log.error("Failed: parent artist %s (ID %s): %s", name, ident, exc)
-        wait_between_requests(index, len(queue))
+        # Fixed 1-second pause for the ALL albums refresh option.
+        wait_between_requests(index, len(queue), delay_seconds=1)
 
 
 def confirm_execution() -> bool:
@@ -513,7 +465,7 @@ def main() -> None:
     print("2. Find duplicate albums (title + artist)")
     print("3. Refresh ALL artists")
     print("4. Refresh ALL albums (via parent artists)")
-    print("5. Find incomplete artists and auto-refresh")
+    print("5. Find artists with no Albums or EPs and auto-refresh")
     print("6. Exit")
 
     choice = input("\nChoose an option [1-6]: ").strip()
@@ -583,31 +535,37 @@ def main() -> None:
                 log.info("Dry-run complete. No refresh requests sent.")
 
         elif choice == "5":
-            log.info("Loading artists for metadata check...")
+            log.info("Loading artists and albums to find artists without Albums or EPs...")
             artists = client.artists()
-            print(f"\nChecking metadata for {len(artists)} artist(s)...")
+            albums = client.albums()
             print(
-                "Fields checked: " + ", ".join(ARTIST_REQUIRED_METADATA)
+                f"\nChecking {len(artists)} artist(s) against "
+                f"{len(albums)} release record(s)..."
             )
-            incomplete = find_incomplete_artists(client, artists)
-            print_incomplete_artists(incomplete)
+            without_albums_or_eps = find_artists_without_albums_or_eps(
+                artists, albums
+            )
+            print_artists_without_albums_or_eps(without_albums_or_eps)
 
-            if not incomplete:
+            if not without_albums_or_eps:
                 return
 
             if DRY_RUN_DEFAULT:
                 log.info(
-                    "DRY RUN: %d incomplete artist(s) found; no refreshes sent. "
-                    "Set DRY_RUN_DEFAULT=false in .env to enable automatic refresh.",
-                    len(incomplete),
+                    "DRY RUN: %d artist(s) with no Albums or EPs found; "
+                    "no refreshes sent. Set DRY_RUN_DEFAULT=false in .env "
+                    "to enable automatic refresh.",
+                    len(without_albums_or_eps),
                 )
             else:
                 # By request, no extra confirmation in live mode.
                 print(
-                    f"\nLive mode: automatically refreshing {len(incomplete)} "
-                    "incomplete artist(s)."
+                    f"\nLive mode: automatically refreshing "
+                    f"{len(without_albums_or_eps)} artist(s) with no Albums or EPs."
                 )
-                refresh_incomplete_artists(client, incomplete)
+                refresh_artists_without_albums_or_eps(
+                    client, without_albums_or_eps
+                )
 
     except FloppyAPIError as exc:
         log.error("%s", exc)
