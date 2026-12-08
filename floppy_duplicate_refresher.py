@@ -16,6 +16,7 @@ No records are deleted or merged.
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
 import re
@@ -439,7 +440,12 @@ def refresh_album_parent_artists(client: FloppyClient,
         wait_between_requests(index, len(queue), delay_seconds=1)
 
 
-def confirm_execution() -> bool:
+def confirm_execution(force: bool = False) -> bool:
+    # --force explicitly authorizes live refreshes and skips the prompt.
+    if force:
+        log.warning("--force supplied: running live refreshes without confirmation.")
+        return True
+
     if DRY_RUN_DEFAULT:
         print("\n.env has DRY_RUN_DEFAULT=true. This run will be a dry-run.")
         print("Set DRY_RUN_DEFAULT=false in .env to enable refreshes.")
@@ -452,6 +458,26 @@ def confirm_execution() -> bool:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Find duplicates and refresh Floppy artist discographies."
+    )
+    parser.add_argument(
+        "choice",
+        nargs="?",
+        choices=("1", "2", "3", "4", "5", "6"),
+        help=(
+            "operation: 1=duplicate artists, 2=duplicate albums, "
+            "3=all artists, 4=all albums, 5=artists without Albums/EPs, "
+            "6=exit"
+        ),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="perform live refreshes, overriding DRY_RUN_DEFAULT and skipping confirmation",
+    )
+    args = parser.parse_args()
+
     try:
         client = FloppyClient()
     except FloppyAPIError as exc:
@@ -468,7 +494,7 @@ def main() -> None:
     print("5. Find artists with no Albums or EPs and auto-refresh")
     print("6. Exit")
 
-    choice = input("\nChoose an option [1-6]: ").strip()
+    choice = args.choice or input("\nChoose an option [1-6]: ").strip()
     if choice == "6":
         print("Goodbye.")
         return
@@ -483,7 +509,7 @@ def main() -> None:
             print_artist_groups(groups)
             if not groups:
                 return
-            if confirm_execution():
+            if confirm_execution(args.force):
                 refresh_artists(client, groups)
             else:
                 log.info("Dry-run complete. No refresh requests sent.")
@@ -498,7 +524,7 @@ def main() -> None:
                 "NOTE: Album refresh is performed through the parent artist's "
                 "discography-sync endpoint."
             )
-            if confirm_execution():
+            if confirm_execution(args.force):
                 refresh_album_parent_artists(client, groups)
             else:
                 log.info("Dry-run complete. No refresh requests sent.")
@@ -511,7 +537,7 @@ def main() -> None:
                 print(f"  - ID: {artist_id(item)} | Name: {artist_name(item)}")
             if not artists:
                 return
-            if confirm_execution():
+            if confirm_execution(args.force):
                 refresh_artists(client, [[item] for item in artists])
             else:
                 log.info("Dry-run complete. No refresh requests sent.")
@@ -527,7 +553,7 @@ def main() -> None:
             )
             if not albums:
                 return
-            if confirm_execution():
+            if confirm_execution(args.force):
                 refresh_album_parent_artists(
                     client, [[album] for album in albums]
                 )
@@ -550,7 +576,7 @@ def main() -> None:
             if not without_albums_or_eps:
                 return
 
-            if DRY_RUN_DEFAULT:
+            if DRY_RUN_DEFAULT and not args.force:
                 log.info(
                     "DRY RUN: %d artist(s) with no Albums or EPs found; "
                     "no refreshes sent. Set DRY_RUN_DEFAULT=false in .env "
@@ -558,7 +584,7 @@ def main() -> None:
                     len(without_albums_or_eps),
                 )
             else:
-                # By request, no extra confirmation in live mode.
+                # Live mode (DRY_RUN_DEFAULT=false or --force): no extra prompt.
                 print(
                     f"\nLive mode: automatically refreshing "
                     f"{len(without_albums_or_eps)} artist(s) with no Albums or EPs."
